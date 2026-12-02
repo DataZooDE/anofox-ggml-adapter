@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [2026.12.02]
+
+### Added
+- Op `GatedDeltaRule` (domain `anofox`): the recurrence of Gated DeltaNet linear attention (Qwen3.5, Julia-2), lowered to ggml_gated_delta_net on the
+  CPU, CUDA and ROCm. It is defined as a model-local function over Scan (tools/ggml_parity/gated_delta_rule.py), so ONNX Runtime stays the
+  oracle. The MLX interpreter does not have it and refuses such a graph by name. Goldens: gated_delta_rule_{one_token,batch,long}.
+
 ## [2026.12.01]
 
 ### Added
