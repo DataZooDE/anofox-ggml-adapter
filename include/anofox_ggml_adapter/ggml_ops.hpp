@@ -55,6 +55,7 @@ inline const std::map<std::string, GgmlLowering> &GgmlLoweringTable() {
 	    {"Floor", {GgmlLowerKind::NATIVE, "GGML_UNARY_OP_FLOOR"}},
 	    {"Gather", {GgmlLowerKind::COMPOSITE, "ggml_get_rows with I32 indices on dim 0 (int64 indices are cast first); other axes permute first"}},
 	    {"GatherElements", {GgmlLowerKind::CUSTOM, "no per-element gather along an axis in ggml; host kernel"}},
+	    {"GatedDeltaRule", {GgmlLowerKind::NATIVE, "ggml_gated_delta_net, the recurrence of Gated DeltaNet linear attention (Qwen3.5). Not an ONNX op: domain 'anofox', defined by the model-local function in tools/ggml_parity/gated_delta_rule.py, whose Scan body is what ONNX Runtime runs"}},
 	    {"GatherND", {GgmlLowerKind::CUSTOM, "no n-d index gather in ggml; host kernel"}},
 	    {"Gemm", {GgmlLowerKind::COMPOSITE, "ggml_mul_mat + ggml_add bias, with alpha/beta/transA/transB handled by layout"}},
 	    {"Greater", {GgmlLowerKind::CUSTOM, "no ggml comparison ops; host kernel producing an I32 mask"}},
@@ -119,7 +120,7 @@ inline const std::set<std::string> &GgmlSupportedOps() {
 	                                          "ReduceMean", "ReduceSum", "LayerNormalization", "Expand", "Concat", "Slice", "Equal", "Less", "LessOrEqual", "Greater", "GreaterOrEqual", "And", "Or", "Not", "IsNaN", "IsInf", "Where",
 	                                          "Ceil", "Floor", "Round", "Sign", "Relu", "Sigmoid", "Sin", "Cos", "Softplus", "Reciprocal", "Erf", "Pow", "Max",
 	                                          "Min", "Mod", "Clip", "Gemm", "Cast", "ReduceMax", "ReduceMin", "ReduceProd", "Shape", "Size", "Constant", "ConstantOfShape",
-	                                          "Range", "Gather", "CastLike", "TopK", "GatherElements", "SplitToSequence", "SequenceAt", "Pad", "CumSum", "Einsum", "GatherND", "ScatterND", "ScatterElements"};
+	                                          "Range", "Gather", "CastLike", "TopK", "GatherElements", "SplitToSequence", "SequenceAt", "Pad", "CumSum", "Einsum", "GatherND", "ScatterND", "ScatterElements", "GatedDeltaRule"};
 	return ops;
 }
 

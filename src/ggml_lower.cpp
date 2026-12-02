@@ -2421,6 +2421,21 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 			if (op == "ReduceMean" && low.shapes.at(n.outputs.at(0)).dtype == ShapeDtype::I64) {
 				out = low.Custom(C_TRUNC, {out}, NeOf(out)); // an integer mean is a truncating integer division
 			}
+		} else if (op == "GatedDeltaRule") {
+			// ONNX [B, T, H, D] is ggml [D, H, T, B], the op's own layout. The recurrent state starts at zero; the result holds the
+			// answers first and the final state, which nothing reads, after them.
+			std::vector<ggml_tensor *> args;
+			for (size_t i = 0; i < 5; i++) {
+				args.push_back(low.Contiguous(in(i)));
+			}
+			const Shape &s = sh(2);
+			if (s[1] == 0 || Numel(s) == 0) {
+				Fail(n, "GatedDeltaRule over no tokens is not implemented");
+			}
+			ggml_tensor *state = ggml_fill_inplace(ctx.get(), ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, s[3], s[3], s[2], s[0]), 0.0f);
+			ggml_tensor *both = ggml_gated_delta_net(ctx.get(), args[0], args[1], args[2], args[3], args[4], state, 1);
+			const size_t f = sizeof(float);
+			out = ggml_view_4d(ctx.get(), both, s[3], s[2], s[1], s[0], s[3] * f, s[3] * s[2] * f, s[3] * s[2] * s[1] * f, 0);
 		} else if (op == "LayerNormalization") {
 			std::vector<ggml_tensor *> params;
 			for (size_t i = 1; i < n.inputs.size(); i++) {
