@@ -1149,6 +1149,17 @@ std::vector<ShapeValue> Evaluator::Run(const Node &n, const std::vector<const Sh
 		}
 		return {Unknown({m, nn}, ShapeDtype::F32)};
 	}
+	if (op == "GatedDeltaRule") { // q, k, v [B, T, H, D], log-decay g and beta [B, T, H, 1] -> [B, T, H, D]
+		if (in.size() != 5 || in[2]->shape.size() != 4 || in[0]->shape != in[2]->shape || in[1]->shape != in[2]->shape) {
+			Fail(n, "GatedDeltaRule needs q, k and v of one shape [B, T, H, D], and g and beta");
+		}
+		Shape gate = in[2]->shape;
+		gate[3] = 1;
+		if (in[3]->shape != gate || in[4]->shape != gate) {
+			Fail(n, "GatedDeltaRule needs g and beta of shape [B, T, H, 1]");
+		}
+		return {Unknown(in[2]->shape, ShapeDtype::F32)};
+	}
 	if (op == "Softmax" || op == "LayerNormalization") {
 		std::vector<ShapeValue> out = {Unknown(in[0]->shape, ShapeDtype::F32)};
 		Shape stats = in[0]->shape; // Mean and InvStdDev: the normalised axes collapse to 1

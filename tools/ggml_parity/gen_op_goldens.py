@@ -24,6 +24,9 @@ import onnx
 import onnxruntime as ort
 from onnx import TensorProto, helper, numpy_helper
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gated_delta_rule  # noqa: E402
+
 OUT = os.path.join(os.path.dirname(__file__), "..", "..", "test", "fixtures", "ggml_ops")
 rng = np.random.default_rng(20260721)
 NAN, INF = np.float32("nan"), np.float32("inf")
@@ -68,7 +71,7 @@ def fmt(kind, name, arr):
     return f"{kind} {name} {dt} {dims} {vals}".rstrip()
 
 
-def case(name, op, inputs, nodes=None, inits=None, **attrs):
+def case(name, op, inputs, nodes=None, inits=None, functions=(), **attrs):
     """One case: `op` over float `inputs` {name: array}; `inits` are baked into the graph as initializers."""
     inits = inits or {}
     inputs = {n: np.asarray(a) for n, a in inputs.items()}  # np.float32 scalars -> 0-d arrays
@@ -78,7 +81,8 @@ def case(name, op, inputs, nodes=None, inits=None, **attrs):
     graph_inputs = [vi(n, a) for n, a in inputs.items()]
     initializers = [numpy_helper.from_array(a, n) for n, a in inits.items()]
     probe = helper.make_graph(nodes, name, graph_inputs, [helper.make_empty_tensor_value_info("y")], initializer=initializers)
-    model = helper.make_model(probe, opset_imports=[helper.make_opsetid("", 18)])
+    imports = [helper.make_opsetid("", 18)] + [helper.make_opsetid(f.domain, 1) for f in functions]
+    model = helper.make_model(probe, opset_imports=imports, functions=list(functions))
     model.ir_version = 10
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL  # the plain kernels, not fused/folded ones
@@ -86,7 +90,7 @@ def case(name, op, inputs, nodes=None, inits=None, **attrs):
     (result,) = sess.run(["y"], feeds)
     dt = {np.dtype("float32"): TensorProto.FLOAT, np.dtype("int64"): TensorProto.INT64, np.dtype("int32"): TensorProto.INT32, np.dtype("bool"): TensorProto.BOOL}[result.dtype]
     graph = helper.make_graph(nodes, name, graph_inputs, [helper.make_tensor_value_info("y", dt, list(result.shape))], initializer=initializers)
-    final = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    final = helper.make_model(graph, opset_imports=imports, functions=list(functions))
     final.ir_version = 10
     onnx.checker.check_model(final)
     with open(os.path.join(OUT, name + ".onnx"), "wb") as f:
@@ -880,5 +884,17 @@ case("gelu_erf_pattern_half_inside", "Erf", {"x": spiked(4, 64)}, nodes=[
 # A batched activation times a 2-D weight (kumo-tabular: [B, 4, 32] x [32, 64] over B = 25200): one matmul over B*4 rows, not B tiny ones.
 case("matmul_batched_activation_2d_weight", "MatMul", {"a": rand(300, 4, 32)}, inits={"w": rand(32, 64)},
      nodes=[helper.make_node("MatMul", ["a", "w"], ["y"])])
+
+
+# Gated DeltaNet's recurrence (Qwen3.5 linear attention), a model-local function over Scan: 1 and 70 tokens, batches, decays from near 0 to 1.
+def unit(a):
+    return (a / np.sqrt((a * a).sum(-1, keepdims=True) + 1e-6)).astype(np.float32)
+
+
+for tag, (b, t, h, d) in {"one_token": (1, 1, 2, 16), "batch": (3, 9, 2, 16), "long": (2, 70, 4, 16)}.items():
+    case(f"gated_delta_rule_{tag}", "GatedDeltaRule", {
+        "q": unit(rand(b, t, h, d)), "k": unit(rand(b, t, h, d)), "v": rand(b, t, h, d),
+        "g": (-np.exp(rand(b, t, h, 1) * 2 - 2)).astype(np.float32), "beta": (1 / (1 + np.exp(-rand(b, t, h, 1)))).astype(np.float32)},
+        nodes=[helper.make_node("GatedDeltaRule", ["q", "k", "v", "g", "beta"], ["y"], domain="anofox")], functions=[gated_delta_rule.function()])
 
 print(len(os.listdir(OUT)) // 2, "cases in", os.path.normpath(OUT))
