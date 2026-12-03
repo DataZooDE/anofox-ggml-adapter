@@ -43,7 +43,7 @@ HostTensors outputs = executor.Run({{"x", {{1, 4}, {0.f, 1.f, 2.f, 3.f}}}}, Ggml
 ## Rules
 
 - **A new ONNX op or attribute form** needs a golden first (`tools/ggml_parity/gen_op_goldens.py`, ONNX Runtime is the oracle;
-  regenerate with `uv run tools/ggml_parity/gen_op_goldens.py`), then the lowering in `src/ggml_lower.cpp` and its row in `ggml_ops.hpp`.
+  regenerate with `uv run tools/ggml_parity/gen_op_goldens.py`, compare with `check_goldens.py`), then the lowering in `src/ggml_lower.cpp` and its row in `ggml_ops.hpp`.
   `GgmlRefusal` names any op the engine lacks. Never compare a golden with a loose tolerance to make it pass: exact ops are bit-exact.
 - The adapter knows nothing about its hosts: error texts take the host's advice (`GgmlExecutorConfig::out_of_memory_remedy`, the
   `remedy` of `GgmlRefusal`).
