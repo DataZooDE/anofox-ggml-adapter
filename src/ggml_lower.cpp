@@ -3216,6 +3216,16 @@ std::vector<std::string> GgmlDeviceNames() {
 	return names;
 }
 
+std::vector<uint8_t> QuantizeQ8_0(const float *data, size_t rows, size_t columns) {
+	if (!data || rows == 0 || columns == 0 || columns % 32 != 0 || rows > SIZE_MAX / columns ||
+	    rows * columns > SIZE_MAX / sizeof(float) || rows * columns > static_cast<size_t>(INT64_MAX)) {
+		throw std::runtime_error("q8_0 requires a nonempty matrix with columns divisible by 32 and a valid element count");
+	}
+	std::vector<uint8_t> bytes(rows * columns / 32 * 34);
+	QuantizeQ8Rows(data, bytes.data(), rows, columns);
+	return bytes;
+}
+
 struct GgmlExecutor::Impl {
 	const ::anofox::onnxread::Graph &graph;
 	GgmlExecutorConfig config;

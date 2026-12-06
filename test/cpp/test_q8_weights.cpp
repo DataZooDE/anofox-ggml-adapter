@@ -311,3 +311,24 @@ TEST_CASE("q8: packed buffers copy once and cannot become raw outputs", "[adapte
 	REQUIRE_THROWS_WITH(device.PreloadWeights(), Catch::Contains("q8_0") && Catch::Contains("CPU"));
 	REQUIRE_THROWS_WITH(device.Run(inputs, {}), Catch::Contains("q8_0") && Catch::Contains("CPU"));
 }
+
+TEST_CASE("q8: C++ packing matches the Python reference bytes", "[adapter][q8]") {
+	std::ifstream input("test/fixtures/q8/reference.f32", std::ios::binary);
+	std::ifstream golden("test/fixtures/q8/reference.q8", std::ios::binary);
+	REQUIRE(input.good());
+	REQUIRE(golden.good());
+	std::vector<float> values(256);
+	input.read(reinterpret_cast<char *>(values.data()), values.size() * sizeof(float));
+	REQUIRE(input.gcount() == static_cast<std::streamsize>(values.size() * sizeof(float)));
+	std::vector<uint8_t> expected(std::istreambuf_iterator<char>(golden), {});
+	REQUIRE(expected.size() == 272);
+	REQUIRE(QuantizeQ8_0(values.data(), 8, 32) == expected);
+	REQUIRE_THROWS_AS(QuantizeQ8_0(nullptr, 8, 32), std::runtime_error);
+	REQUIRE_THROWS_AS(QuantizeQ8_0(values.data(), 0, 32), std::runtime_error);
+	REQUIRE_THROWS_AS(QuantizeQ8_0(values.data(), 8, 31), std::runtime_error);
+	REQUIRE_THROWS_AS(QuantizeQ8_0(values.data(), SIZE_MAX, 32), std::runtime_error);
+	for (float bad : {INFINITY, NAN, 1e38f, 1e-40f}) {
+		std::fill(values.begin(), values.end(), bad);
+		REQUIRE_THROWS_AS(QuantizeQ8_0(values.data(), 8, 32), std::runtime_error);
+	}
+}

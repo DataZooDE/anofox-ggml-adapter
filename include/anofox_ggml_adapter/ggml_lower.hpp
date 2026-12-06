@@ -33,6 +33,11 @@ using HostTensors = std::map<std::string, HostTensor>;
 //! Resident weight format. Q8_0 is opt-in and supported only by the plain CPU executor.
 enum class WeightType { F32, Q8_0 };
 
+//! Pack a nonempty fp32 row-major matrix into ggml q8_0 blocks (native endian, 34 bytes per 32 values). columns must be divisible
+//! by 32. Uses ggml's deterministic reference rounding (ties away from zero); rejects non-finite values/scales/reciprocals and bad
+//! dimensions. Transpose MatMul B / Gemm(transB=0) before calling; this helper does not transpose or write a file header.
+std::vector<uint8_t> QuantizeQ8_0(const float *data, size_t rows, size_t columns);
+
 //! A weight kept outside the ONNX file: `count` is its logical element count, checked against the initializer's shape.
 struct ExternalWeight {
 	const float *data = nullptr; // `count` elements of the type below (reinterpreted: for 10 and 16 these are 2-byte values, not floats)
