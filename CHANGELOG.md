@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+- Opt-in CPU q8_0 weights through `GgmlExecutorConfig::weight_type` / `GgmlRunOptions::weight_type`, with f32 unchanged by default.
+  Compatible 2-D MatMul/Gemm weights and axis-0 Gather tables quantize once from fp32/fp16/bf16, with transposed execution layouts
+  prepared at load and conservative f32 fallbacks for other consumers. Device executors refuse q8_0.
+- `ExternalWeight` packed q8_0 injection (bytes, byte size and transpose flag), persistent across compiled shapes and `Trim()`;
+  `GgmlExecutor::ResidentWeightBytes()` reports actual materialized/preloaded weight storage.
+- `QuantizeQ8_0` and `tools/q8_0.py` for offline packing, checked byte-for-byte against a fixed NumPy golden; Catch coverage for
+  both injection paths, Gemm transpose forms, Gather, fp16/bf16, memory accounting, refusals, default f32 bits and a fused encoder.
+
 ## [2026.12.02]
 
 ### Added
