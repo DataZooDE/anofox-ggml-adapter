@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -30,25 +31,36 @@ struct HostTensor {
 
 using HostTensors = std::map<std::string, HostTensor>;
 
-//! Resident weight format. Q8_0 is opt-in and supported only by the plain CPU executor.
-enum class WeightType { F32, Q8_0 };
+//! Resident weight format. Quantized formats are opt-in and plain CPU only; Q6_K is restricted to Gather tables.
+enum class WeightType { F32, Q8_0, Q6_K };
 
 //! Pack a nonempty fp32 row-major matrix into ggml q8_0 blocks (native endian, 34 bytes per 32 values). columns must be divisible
 //! by 32. Uses ggml's deterministic reference rounding (ties away from zero); rejects non-finite values/scales/reciprocals and bad
 //! dimensions. Transpose MatMul B / Gemm(transB=0) before calling; this helper does not transpose or write a file header.
 std::vector<uint8_t> QuantizeQ8_0(const float *data, size_t rows, size_t columns);
 
+//! Pack ONNX row-major Gather rows using ggml's q6_K reference quantizer (native endian, 210 bytes per 256 values).
+//! columns must be divisible by 256. Rejects invalid dimensions, non-finite values and abs(value)>1e5 (the reference's weighted
+//! scale search can overflow on extreme inputs). Does not transpose or write a file header.
+std::vector<uint8_t> QuantizeQ6_K(const float *data, size_t rows, size_t columns);
+
 //! A weight kept outside the ONNX file: `count` is its logical element count, checked against the initializer's shape.
 struct ExternalWeight {
 	const float *data = nullptr; // `count` elements of the type below (reinterpreted: for 10 and 16 these are 2-byte values, not floats)
 	size_t count = 0;
-	int onnx_type = 1;           // ONNX element type at data: 1 float32, 10 float16, 16 bfloat16; CPU upcasts 16-bit with weight_type=Q8_0
-	//! Pre-quantized injection is independent of the executor's weight_type. For Q8_0, data/onnx_type are ignored; count is still
-	//! the logical element count. bytes holds exactly byte_size=count/32*34 bytes, copied once into executor-owned storage.
+	int onnx_type = 1;           // ONNX element type at data: 1 float32, 10 float16, 16 bfloat16; CPU upcasts 16-bit when quantization is enabled
+	//! Pre-quantized injection is independent of the executor's format settings. For Q8_0/Q6_K, data/onnx_type are ignored; count is still
+	//! the logical element count. Q8_0 bytes holds exactly byte_size=count/32*34 bytes, copied once into executor-owned storage.
 	//! Each consecutive block of 32 values is ggml block_q8_0: a native-endian IEEE fp16 scale followed by 32 signed int8 values,
 	//! without padding (34 bytes). Each row's inner dimension must be divisible by 32. The source may be unaligned/memory-mapped.
 	//! Gather(axis=0) and Gemm(transB=1) use ONNX row-major blocks (transposed=false). MatMul's right operand and Gemm(transB=0)
 	//! use blocks of the TRANSPOSED ONNX matrix (transposed=true). All consumers must agree on this layout and support q8_0.
+	//! Q6_K is accepted only for tables whose consumers are all supported axis-0 Gather nodes (graph-input or constant indices).
+	//! transposed must be false, row length a multiple of 256, byte_size=count/256*210. Each block_q6_K is 128 uint8 low-bit bytes,
+	//! 64 uint8 high-bit bytes, 16 int8 group scales, then a native-endian IEEE fp16 super-block scale, without padding. Each half
+	//! block packs four groups of 32 levels L in [0,63]: ql[l]=L[l]&15 | (L[l+64]&15)<<4, ql[l+32]=L[l+32]&15 | (L[l+96]&15)<<4;
+	//! qh[l] holds their respective upper two bits in bits 0..1, 2..3, 4..5, 6..7. Values are d*scales[i/16]*(L[i]-32).
+	//! MatMul/Gemm, other consumers, incompatible dimensions, malformed sizes and transposed Q6_K injection are refused.
 	WeightType weight_type = WeightType::F32;
 	const void *bytes = nullptr;
 	size_t byte_size = 0;
@@ -75,6 +87,7 @@ struct GgmlRunOptions {
 	bool strict_fp32 = false;                   // see GgmlExecutorConfig::strict_fp32 (the executor fills this in from its own configuration)
 	bool batch_invariant = false;               // see GgmlExecutorConfig::batch_invariant (likewise)
 	WeightType weight_type = WeightType::F32;    // see GgmlExecutorConfig::weight_type (likewise)
+	std::optional<WeightType> gather_weight_type; // unset inherits weight_type; see GgmlExecutorConfig (likewise)
 };
 
 //! Run `graph` on the float `inputs` (plus the typed inputs in `options`) and return its outputs, through ggml. Inline initializers are read from the
@@ -108,6 +121,10 @@ struct GgmlExecutorConfig {
 	//! Q8_0 quantizes compatible 2-D MatMul/Gemm weights and axis-0 Gather tables once, on preload/first use. All consumers must
 	//! support one packed layout, with an inner dimension divisible by 32; everything else stays f32. Plain CPU only.
 	WeightType weight_type = WeightType::F32;
+	//! Override the format for tables used exclusively by supported Gather nodes. Unset inherits weight_type; F32 keeps tables
+	//! unquantized, Q8_0 packs 32-value blocks, Q6_K packs 256-value blocks (other row lengths are refused for Q6_K). A table shared
+	//! with MatMul/Gemm stays f32 when the requested formats differ. Q6_K is not allowed in weight_type. Plain CPU only.
+	std::optional<WeightType> gather_weight_type;
 };
 
 //! The ggml devices this build can run on, e.g. "CPU", "CUDA0", "ROCm0": a diagnostic for `device` errors and the backend table.
@@ -128,7 +145,7 @@ public:
 
 	//! Uploads every float32 external weight into device memory now (a device executor does it lazily, the first time a graph needs each one), so device
 	//! out-of-memory and the one-time upload cost land at load, not in the first query. A weight whose layout the lowering cannot place is skipped here
-	//! and reported by the run that needs it. On the plain CPU, prepares eligible q8_0 weights (including packed injection). Returns the number newly prepared/uploaded.
+	//! and reported by the run that needs it. On the plain CPU, prepares eligible quantized weights (including packed injection). Returns the number newly prepared/uploaded.
 	size_t PreloadWeights();
 	//! Drop every compiled graph and its activation memory (the next call recompiles).
 	void Trim();
@@ -148,7 +165,7 @@ public:
 	size_t UploadedBytes() const;
 	//! Bytes of initializer copies the cached compiled graphs hold (inline weights the lowering had to decode; float32 ones are read in place).
 	size_t InitializerCopyBytes() const;
-	//! Logical resident bytes of materialized/preloaded weights, including caller-backed f32 and executor-owned q8_0. Counts each
+	//! Logical resident bytes of materialized/preloaded weights, including caller-backed f32 and executor-owned quantized storage. Counts each
 	//! weight once across cached shapes, excludes allocator padding, activations and the caller's original buffers for converted weights.
 	size_t ResidentWeightBytes() const;
 

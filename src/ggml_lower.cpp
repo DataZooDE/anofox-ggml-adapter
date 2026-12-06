@@ -1501,6 +1501,20 @@ void QuantizeQ8Rows(const float *data, void *bytes, size_t rows, size_t cols) {
 	ggml_quantize_chunk(GGML_TYPE_Q8_0, data, bytes, 0, rows, cols, nullptr);
 }
 
+//! q6_K's weighted search forms sums of x^3 and compares their squares. Keep those float intermediates finite.
+void QuantizeQ6Rows(const float *data, void *bytes, size_t rows, size_t cols) {
+	for (size_t i = 0; i < rows * cols; i++) {
+		if (!std::isfinite(data[i]) || std::abs(data[i]) > 1e5f) {
+			throw std::runtime_error("q6_K requires finite weights with absolute value <= 1e5");
+		}
+	}
+	ggml_quantize_chunk(GGML_TYPE_Q6_K, data, bytes, 0, rows, cols, nullptr);
+}
+
+const char *WeightTypeName(WeightType type) {
+	return type == WeightType::Q6_K ? "q6_K" : type == WeightType::Q8_0 ? "q8_0" : "f32";
+}
+
 //! ONNX element types a weight kept outside the ONNX file can be stored as (the device path upcasts 10 and 16 to float32 on upload).
 bool IsStoredWeightType(int onnx_type) {
 	return onnx_type == 1 || onnx_type == 10 || onnx_type == 16;
@@ -1755,8 +1769,8 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 				return;
 			}
 		}
-		if (supplied.weight_type == WeightType::Q8_0) {
-			throw std::runtime_error("ggml lowering: q8_0 weights require the plain CPU executor");
+		if (supplied.weight_type == WeightType::Q8_0 || supplied.weight_type == WeightType::Q6_K) {
+			throw std::runtime_error(std::string("ggml lowering: ") + WeightTypeName(supplied.weight_type) + " weights require the plain CPU executor");
 		}
 		if (!inline_data && count > 0) {
 			// Weights kept outside the ONNX file: the leaf points straight at the caller's buffer (nothing is copied here).
@@ -2897,8 +2911,8 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 			tensor_of(pseudo, name); // a folded float constant
 			it = low.tensors.find(name);
 		}
-		if (it->second->type == GGML_TYPE_Q8_0) {
-			throw std::runtime_error("ggml lowering: cannot return packed q8_0 initializer '" + name + "' as a graph output");
+		if (ggml_is_quantized(it->second->type)) {
+			throw std::runtime_error(std::string("ggml lowering: cannot return packed ") + ggml_type_name(it->second->type) + " initializer '" + name + "' as a graph output");
 		}
 		// An output must be a fresh, contiguous node: a graph input or a view cannot be read back in place.
 		ggml_tensor *t = ggml_cont(ctx.get(), it->second);
@@ -3226,6 +3240,16 @@ std::vector<uint8_t> QuantizeQ8_0(const float *data, size_t rows, size_t columns
 	return bytes;
 }
 
+std::vector<uint8_t> QuantizeQ6_K(const float *data, size_t rows, size_t columns) {
+	if (!data || rows == 0 || columns == 0 || columns % 256 != 0 || rows > SIZE_MAX / columns ||
+	    rows * columns > SIZE_MAX / sizeof(float) || rows * columns > static_cast<size_t>(INT64_MAX)) {
+		throw std::runtime_error("q6_K requires a nonempty matrix with columns divisible by 256 and a valid element count");
+	}
+	std::vector<uint8_t> bytes(rows * columns / 256 * 210);
+	QuantizeQ6Rows(data, bytes.data(), rows, columns);
+	return bytes;
+}
+
 struct GgmlExecutor::Impl {
 	const ::anofox::onnxread::Graph &graph;
 	GgmlExecutorConfig config;
@@ -3245,6 +3269,8 @@ struct GgmlExecutor::Impl {
 	std::map<std::string, CpuWeight> cpu_weights;
 	std::map<std::string, size_t> resident_weights;
 	std::map<std::string, bool> q8_layouts; // eligible initializer -> transpose ONNX rows before packing
+	std::set<std::string> gather_tables;   // exclusively supported Gather consumers, before checking block alignment
+	std::set<std::string> gather_consumers; // any Gather consumer, to detect conflicting format requests
 
 	Impl(const ::anofox::onnxread::Graph &graph_p, GgmlExecutorConfig config_p) : graph(graph_p), config(std::move(config_p)) {
 		try {
@@ -3260,13 +3286,21 @@ struct GgmlExecutor::Impl {
 	}
 
 	void Init() {
+		if (config.weight_type == WeightType::Q6_K) {
+			throw std::runtime_error("ggml lowering: q6_K is Gather-only; use gather_weight_type, not weight_type for MatMul/Gemm");
+		}
 		if (config.weight_type != WeightType::F32 && config.weight_type != WeightType::Q8_0) {
 			throw std::runtime_error("ggml lowering: unknown weight_type");
 		}
-		if (config.weight_type == WeightType::Q8_0 && config.device != "cpu") {
-			throw std::runtime_error("ggml lowering: weight_type=q8_0 requires the plain CPU executor; devices/plugins are unsupported");
+		const WeightType gather_type = config.gather_weight_type.value_or(config.weight_type);
+		if (gather_type != WeightType::F32 && gather_type != WeightType::Q8_0 && gather_type != WeightType::Q6_K) {
+			throw std::runtime_error("ggml lowering: unknown gather_weight_type");
 		}
-		PlanQ8Weights();
+		if ((config.weight_type != WeightType::F32 || gather_type != WeightType::F32) && config.device != "cpu") {
+			const auto type = gather_type != WeightType::F32 ? gather_type : config.weight_type;
+			throw std::runtime_error(std::string("ggml lowering: ") + WeightTypeName(type) + " requires the plain CPU executor; devices/plugins are unsupported");
+		}
+		PlanWeightLayouts();
 		config.threads = std::min(std::max(config.threads, 1), 256);
 		cpu.reset(ggml_backend_cpu_init());
 		if (!cpu) {
@@ -3353,7 +3387,7 @@ struct GgmlExecutor::Impl {
 	}
 
 	//! Conservative whole-graph use analysis: a packed leaf must never reach an f32 custom kernel, transpose, broadcast or output copy.
-	void PlanQ8Weights() {
+	void PlanWeightLayouts() {
 		std::unordered_map<std::string, std::vector<std::pair<const Node *, size_t>>> uses;
 		for (const auto &n : graph.nodes) {
 			for (size_t i = 0; i < n.inputs.size(); i++) uses[n.inputs[i]].emplace_back(&n, i);
@@ -3368,10 +3402,12 @@ struct GgmlExecutor::Impl {
 			    outputs.count(t.name) || inputs.count(t.name)) {
 				continue;
 			}
-			bool eligible = true, seen = false, transpose = false;
+			bool eligible = true, seen = false, transpose = false, only_gather = true;
 			for (const auto &use : uses[t.name]) {
 				const Node &n = *use.first;
 				const size_t i = use.second;
+				only_gather = only_gather && n.op_type == "Gather" && i == 0;
+				if (n.op_type == "Gather") gather_consumers.insert(t.name);
 				bool supported = false, layout = false;
 				if (i == 1 && (n.op_type == "MatMul" || n.op_type == "Gemm")) {
 					supported = true;
@@ -3385,19 +3421,34 @@ struct GgmlExecutor::Impl {
 				transpose = layout;
 				seen = true;
 			}
+			if (eligible && seen && only_gather) gather_tables.insert(t.name);
 			if (eligible && seen && t.dims[transpose ? 0 : 1] % 32 == 0) q8_layouts[t.name] = transpose;
 		}
+	}
+
+	WeightType AutomaticWeightType(const std::string &name) const {
+		const auto gather_type = config.gather_weight_type.value_or(config.weight_type);
+		if (gather_tables.count(name)) return gather_type;
+		// Sharing one layout across Gather and Gemm is safe only when both request the same format.
+		if (gather_consumers.count(name) && gather_type != config.weight_type) return WeightType::F32;
+		return config.weight_type;
 	}
 
 	const CpuWeight *PrepareCpuWeight(const ::anofox::onnxread::Tensor &t, const ExternalWeight &external, bool preload = false) {
 		auto found = cpu_weights.find(t.name);
 		if (found != cpu_weights.end()) return &found->second;
 		const bool inline_data = !t.raw.empty() || !t.floats.empty();
-		const bool packed = !inline_data && external.weight_type == WeightType::Q8_0;
+		const bool packed = !inline_data && (external.weight_type == WeightType::Q8_0 || external.weight_type == WeightType::Q6_K);
+		const WeightType requested = packed ? external.weight_type : AutomaticWeightType(t.name);
 		const auto layout = q8_layouts.find(t.name);
-		const bool quantize = layout != q8_layouts.end() && (packed || config.weight_type == WeightType::Q8_0);
+		if (requested == WeightType::Q6_K && (!gather_tables.count(t.name) || t.dims[1] % 256 != 0)) {
+			throw std::runtime_error("ggml lowering: q6_K weight '" + t.name + "' requires only supported Gather consumers and rows divisible by 256; MatMul/Gemm are unsupported");
+		}
+		const bool quantize = requested == WeightType::Q6_K || (requested == WeightType::Q8_0 && layout != q8_layouts.end());
+		const bool transpose = quantize && requested == WeightType::Q8_0 && layout->second;
 		const int source_type = inline_data ? t.data_type : external.onnx_type;
-		const bool upcast = config.weight_type == WeightType::Q8_0 && (source_type == 10 || source_type == 16);
+		const bool upcast = (config.weight_type != WeightType::F32 || config.gather_weight_type.value_or(config.weight_type) != WeightType::F32) &&
+		                    (source_type == 10 || source_type == 16);
 		size_t count = 1;
 		for (auto d : t.dims) {
 			if (d < 0 || (d && count > SIZE_MAX / static_cast<size_t>(d))) throw std::runtime_error("ggml lowering: invalid weight shape '" + t.name + "'");
@@ -3423,13 +3474,13 @@ struct GgmlExecutor::Impl {
 		pseudo.op_type = "<weight>";
 		CpuWeight w;
 		w.ne = ToStorage(pseudo, Shape(t.dims.begin(), t.dims.end()));
-		if (quantize && layout->second) std::swap(w.ne[0], w.ne[1]);
-		w.type = quantize ? GGML_TYPE_Q8_0 : GGML_TYPE_F32;
-		const size_t size = quantize ? count / 32 * 34 : count * sizeof(float);
+		if (transpose) std::swap(w.ne[0], w.ne[1]);
+		w.type = quantize ? (requested == WeightType::Q6_K ? GGML_TYPE_Q6_K : GGML_TYPE_Q8_0) : GGML_TYPE_F32;
+		const size_t size = count / ggml_blck_size(w.type) * ggml_type_size(w.type);
 		w.bytes.resize(size);
 		if (packed) {
-			if (!external.bytes || external.byte_size != size || external.transposed != layout->second) {
-				throw std::runtime_error("ggml lowering: q8_0 weight '" + t.name + "' has missing bytes, wrong byte size or transposed layout");
+			if (!external.bytes || external.byte_size != size || external.transposed != transpose) {
+				throw std::runtime_error(std::string("ggml lowering: ") + WeightTypeName(requested) + " weight '" + t.name + "' has missing bytes, wrong byte size or transposed layout");
 			}
 			std::memcpy(w.bytes.data(), external.bytes, size);
 		} else {
@@ -3457,11 +3508,16 @@ struct GgmlExecutor::Impl {
 					const size_t nr = std::min(rows - row, chunk_rows);
 					for (size_t r = 0; r < nr; r++) {
 						for (size_t c = 0; c < cols; c++) {
-							float v = read(layout->second ? c * rows + row + r : (row + r) * cols + c);
+							float v = read(transpose ? c * rows + row + r : (row + r) * cols + c);
 							chunk[r * cols + c] = v;
 						}
 					}
-					QuantizeQ8Rows(chunk.data(), w.bytes.data() + row * (cols / 32 * 34), nr, cols);
+					void *dst = w.bytes.data() + row * ggml_row_size(w.type, cols);
+					if (requested == WeightType::Q6_K) {
+						QuantizeQ6Rows(chunk.data(), dst, nr, cols);
+					} else {
+						QuantizeQ8Rows(chunk.data(), dst, nr, cols);
+					}
 				}
 			} else {
 				for (size_t i = 0; i < count; i++) {
@@ -3555,6 +3611,7 @@ Compiled *GgmlExecutor::Impl::Acquire(const HostTensors &inputs, const GgmlRunOp
 	GgmlRunOptions compile_options = options;
 	compile_options.weights = impl.config.weights;
 	compile_options.weight_type = impl.config.weight_type;
+	compile_options.gather_weight_type = impl.config.gather_weight_type;
 	compile_options.strict_fp32 = impl.config.strict_fp32;
 	compile_options.batch_invariant = impl.config.batch_invariant;
 	compile_options.device = impl.config.device; // the lowering fuses attention only where the CPU backend runs the graph
@@ -3567,8 +3624,11 @@ Compiled *GgmlExecutor::Impl::Acquire(const HostTensors &inputs, const GgmlRunOp
 		cpu_provider = [&impl](const ::anofox::onnxread::Tensor &t, const ExternalWeight &w) { return impl.PrepareCpuWeight(t, w); };
 	}
 	std::set<std::string> unfolded_initializers;
-	if (impl.config.weight_type == WeightType::Q8_0) {
-		for (const auto &layout : impl.q8_layouts) unfolded_initializers.insert(layout.first);
+	for (const auto &layout : impl.q8_layouts) {
+		if (impl.AutomaticWeightType(layout.first) != WeightType::F32) unfolded_initializers.insert(layout.first);
+	}
+	for (const auto &name : impl.gather_tables) {
+		if (impl.AutomaticWeightType(name) == WeightType::Q6_K) unfolded_initializers.insert(name);
 	}
 	auto fresh = CompileGraph(impl.graph, inputs, compile_options, impl.config.weights, provider, cpu_provider, unfolded_initializers);
 	impl.compiles++;
@@ -3655,7 +3715,9 @@ size_t GgmlExecutor::PreloadWeights() {
 		}
 		if (IsStoredWeightType(t.data_type) && !inline_data && count > 0) {
 			const ExternalWeight external = impl_->config.weights(t.name, t.dims);
-			if (external.weight_type == WeightType::Q8_0) throw std::runtime_error("ggml lowering: q8_0 weights require the plain CPU executor");
+			if (external.weight_type == WeightType::Q8_0 || external.weight_type == WeightType::Q6_K) {
+				throw std::runtime_error(std::string("ggml lowering: ") + WeightTypeName(external.weight_type) + " weights require the plain CPU executor");
+			}
 			if (external.data && external.count == count && external.onnx_type == t.data_type && !impl_->weights_on_device.count(t.name)) {
 				needed += count * sizeof(float);
 			}
@@ -3752,6 +3814,7 @@ HostTensors GgmlRunGraph(const ::anofox::onnxread::Graph &graph, const HostTenso
 	config.threads = options.threads;
 	config.weights = options.weights;
 	config.weight_type = options.weight_type;
+	config.gather_weight_type = options.gather_weight_type;
 	config.cache_entries = 1;
 	config.device = options.device;
 	config.strict_fp32 = options.strict_fp32;
