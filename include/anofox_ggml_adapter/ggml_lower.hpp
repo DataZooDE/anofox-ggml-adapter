@@ -30,15 +30,28 @@ struct HostTensor {
 
 using HostTensors = std::map<std::string, HostTensor>;
 
-//! A float32 weight kept outside the ONNX file: `count` is the number of floats at `data`, checked against the initializer's shape.
+//! Resident weight format. Q8_0 is opt-in and supported only by the plain CPU executor.
+enum class WeightType { F32, Q8_0 };
+
+//! A weight kept outside the ONNX file: `count` is its logical element count, checked against the initializer's shape.
 struct ExternalWeight {
 	const float *data = nullptr; // `count` elements of the type below (reinterpreted: for 10 and 16 these are 2-byte values, not floats)
 	size_t count = 0;
-	int onnx_type = 1;           // ONNX element type of the bytes at `data`: 1 float32, 10 float16, 16 bfloat16 (the latter two only on a device path, upcast on upload)
+	int onnx_type = 1;           // ONNX element type at data: 1 float32, 10 float16, 16 bfloat16; CPU upcasts 16-bit with weight_type=Q8_0
+	//! Pre-quantized injection is independent of the executor's weight_type. For Q8_0, data/onnx_type are ignored; count is still
+	//! the logical element count. bytes holds exactly byte_size=count/32*34 bytes, copied once into executor-owned storage.
+	//! Each consecutive block of 32 values is ggml block_q8_0: a native-endian IEEE fp16 scale followed by 32 signed int8 values,
+	//! without padding (34 bytes). Each row's inner dimension must be divisible by 32. The source may be unaligned/memory-mapped.
+	//! Gather(axis=0) and Gemm(transB=1) use ONNX row-major blocks (transposed=false). MatMul's right operand and Gemm(transB=0)
+	//! use blocks of the TRANSPOSED ONNX matrix (transposed=true). All consumers must agree on this layout and support q8_0.
+	WeightType weight_type = WeightType::F32;
+	const void *bytes = nullptr;
+	size_t byte_size = 0;
+	bool transposed = false;
 };
 
-//! Where the data of an initializer the ONNX file keeps outside itself (safetensors) lives: the float32 buffer for `name`, valid for the whole
-//! call, or a null `data` when the weight is unknown. The runner uploads it into its own arena (nothing is mapped in place).
+//! Where an external initializer (safetensors) lives: the buffer for `name`, or null data/bytes when unknown. Buffers must outlive
+//! the executor. Plain f32 CPU weights are read in place; converted/packed CPU weights and device weights are copied once.
 using WeightLookup = std::function<ExternalWeight(const std::string &name, const std::vector<int64_t> &dims)>;
 
 //! An integer graph input (train_size, d): its shape and values. The values steer shapes, so the host folds them.
@@ -56,6 +69,7 @@ struct GgmlRunOptions {
 	std::string device = "cpu";                 // see GgmlExecutorConfig::device (used by the one-shot GgmlRunGraph; an executor has its own)
 	bool strict_fp32 = false;                   // see GgmlExecutorConfig::strict_fp32 (the executor fills this in from its own configuration)
 	bool batch_invariant = false;               // see GgmlExecutorConfig::batch_invariant (likewise)
+	WeightType weight_type = WeightType::F32;    // see GgmlExecutorConfig::weight_type (likewise)
 };
 
 //! Run `graph` on the float `inputs` (plus the typed inputs in `options`) and return its outputs, through ggml. Inline initializers are read from the
@@ -86,6 +100,9 @@ struct GgmlExecutorConfig {
 	std::function<size_t()> device_memory_probe;
 	//! What the host tells its user to do when the device runs out of memory (appended to the error).
 	std::string out_of_memory_remedy = "Free the device (unload models you no longer use), use a smaller model, or run on the CPU.";
+	//! Q8_0 quantizes compatible 2-D MatMul/Gemm weights and axis-0 Gather tables once, on preload/first use. All consumers must
+	//! support one packed layout, with an inner dimension divisible by 32; everything else stays f32. Plain CPU only.
+	WeightType weight_type = WeightType::F32;
 };
 
 //! The ggml devices this build can run on, e.g. "CPU", "CUDA0", "ROCm0": a diagnostic for `device` errors and the backend table.
@@ -106,7 +123,7 @@ public:
 
 	//! Uploads every float32 external weight into device memory now (a device executor does it lazily, the first time a graph needs each one), so device
 	//! out-of-memory and the one-time upload cost land at load, not in the first query. A weight whose layout the lowering cannot place is skipped here
-	//! and reported by the run that needs it. A no-op for the CPU device. Returns the number of weights uploaded.
+	//! and reported by the run that needs it. On the plain CPU, prepares eligible q8_0 weights (including packed injection). Returns the number newly prepared/uploaded.
 	size_t PreloadWeights();
 	//! Drop every compiled graph and its activation memory (the next call recompiles).
 	void Trim();
@@ -126,6 +143,9 @@ public:
 	size_t UploadedBytes() const;
 	//! Bytes of initializer copies the cached compiled graphs hold (inline weights the lowering had to decode; float32 ones are read in place).
 	size_t InitializerCopyBytes() const;
+	//! Logical resident bytes of materialized/preloaded weights, including caller-backed f32 and executor-owned q8_0. Counts each
+	//! weight once across cached shapes, excludes allocator padding, activations and the caller's original buffers for converted weights.
+	size_t ResidentWeightBytes() const;
 
 private:
 	struct Impl;

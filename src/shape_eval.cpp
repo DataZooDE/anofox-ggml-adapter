@@ -1369,7 +1369,7 @@ std::vector<ShapeValue> EvaluateNode(const ::anofox::onnxread::Node &node, const
 ShapeEvalResult EvaluateShapes(const ::anofox::onnxread::Graph &graph, const ShapeEvalInput &input) {
 	Evaluator ev;
 	for (const auto &t : graph.initializers) {
-		ev.values[t.name] = TensorConstant(t, nullptr);
+		ev.values[t.name] = input.unfolded_initializers.count(t.name) ? Unknown(t.dims, DtypeOfOnnx(t.data_type)) : TensorConstant(t, nullptr);
 	}
 	for (const auto &kv : input.shapes) {
 		const auto dt = input.dtypes.find(kv.first);
