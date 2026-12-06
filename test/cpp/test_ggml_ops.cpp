@@ -1324,3 +1324,18 @@ TEST_CASE("ggml_lowering: a batch-invariant executor gives every row the same bi
 		REQUIRE(std::memcmp(&seven[i], &forty_two[i], sizeof(float)) == 0);
 	}
 }
+
+TEST_CASE("q8: default and explicit f32 preserve the pre-q8 fixture bits", "[adapter][q8]") {
+	auto c = ReadCase("test/fixtures/ggml_ops/matmul_weight_initializer");
+	auto g = ReadGraph("test/fixtures/ggml_ops/matmul_weight_initializer");
+	const uint32_t baseline[] = {0x3f88fbe8, 0x3e32e7a4, 0xc01f28b3, 0x3ef50370, 0x4020ea5a, 0xbd53079a, 0x3fcf5584, 0x4041d74c, 0x40010158, 0xbfb6aa62, 0x3f97b6b3, 0xbf9b89be, 0xc0507f21, 0x3f2e2f90, 0x405dc550, 0x401c3566, 0xbf354a30, 0xbf97e183, 0x4091e7c1, 0x3d09b140, 0xbff0dad9, 0xc004b23a, 0xbfa42509, 0x4026340a, 0x3eda6ca4, 0xc08d1118, 0xbedda080, 0xbe6822e2, 0xbf859ea2, 0x3f04b4ac};
+	auto implicit = GgmlRunGraph(g, c.inputs).at("y");
+	GgmlRunOptions options;
+	options.weight_type = WeightType::F32;
+	auto explicit_f32 = GgmlRunGraph(g, c.inputs, options).at("y");
+	REQUIRE(std::memcmp(implicit.data.data(), explicit_f32.data.data(), sizeof(baseline)) == 0);
+#if defined(__x86_64__) && !defined(__APPLE__)
+	// Captured on the original engine (7eb12f6), AVX2 CPU kernels; other architectures may accumulate differently.
+	REQUIRE(std::memcmp(implicit.data.data(), baseline, sizeof(baseline)) == 0);
+#endif
+}
