@@ -17,6 +17,7 @@ if(ANOFOX_GGML_ADAPTER_TESTS)
         test/cpp/test_ggml_ops.cpp
         test/cpp/test_ggml_engine.cpp
         test/cpp/test_q8_weights.cpp
+        test/cpp/test_q6_weights.cpp
         test/cpp/test_rank_reduce.cpp
         test/cpp/test_shape_eval.cpp
         test/cpp/test_plugin_host.cpp
