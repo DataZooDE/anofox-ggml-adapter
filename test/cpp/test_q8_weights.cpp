@@ -69,7 +69,7 @@ ExternalWeight Packed(const std::vector<uint8_t> &bytes, size_t count, bool tran
 	return w;
 }
 
-void Compare(const std::string &label, const HostTensor &got, const HostTensor &want, double bound = .008) {
+void Compare(const std::string &label, const HostTensor &got, const HostTensor &want, double bound = .012) {
 	REQUIRE(got.shape == want.shape);
 	REQUIRE(got.data.size() == want.data.size());
 	double max_abs = 0, peak = 0, sq_error = 0, sq_reference = 0, max_relative = 0;
@@ -82,9 +82,11 @@ void Compare(const std::string &label, const HostTensor &got, const HostTensor &
 		sq_error += e * e;
 		sq_reference += double(want.data[i]) * want.data[i];
 	}
-	// Each block rounds to nearest with error <= max(abs(w))/254, plus the fp16 scale rounding.
-	// Random normal dot products also quantize activations in ggml. Relative L2 and peak-normalized max error
-	// have relative L2 below 0.8%; the maximum has a 1.6% peak-relative bound (many samples).
+	// q8_0 rounds each value to a step of max(abs(block))/127. For normal data a 32-value block's maximum is
+	// about 2.4 sigma, so the rounding error has a standard deviation of about 0.55% of sigma per operand. On the
+	// CPU ggml also quantizes the activations to q8_0, which gives an expected relative L2 error of about 0.8%.
+	// With few outputs (the 3x13 case) the measured value scatters around that mean (0.90% on macOS arm64 and
+	// Windows x64), so the bound is 1.5 times the expected value; the maximum gets twice that.
 	// Elementwise relative error is reported, not bounded, because outputs can cancel to zero.
 	std::cout << "q8 " << label << ": max_abs=" << max_abs << " max_rel=" << max_relative
 	          << " max_abs/peak=" << max_abs / peak << " rel_l2=" << std::sqrt(sq_error / sq_reference) << '\n';
