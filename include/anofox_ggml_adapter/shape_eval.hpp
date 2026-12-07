@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -47,6 +48,8 @@ struct ShapeEvalInput {
 	std::map<std::string, std::vector<int64_t>> int_shapes;
 	//! Element types of float-held inputs that are not float32 data (a bool mask such as cat_mask): the values stay unknown, the type is known.
 	std::map<std::string, ShapeDtype> dtypes;
+	//! Initializers whose values must stay unknown (the executor will replace their float data with quantized storage).
+	std::set<std::string> unfolded_initializers;
 };
 
 struct ShapeEvalResult {
