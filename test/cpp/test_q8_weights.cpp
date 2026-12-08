@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <future>
 
 using namespace anofox::ggml_adapter;
 namespace {
@@ -333,4 +334,29 @@ TEST_CASE("q8: C++ packing matches the Python reference bytes", "[adapter][q8]")
 		std::fill(values.begin(), values.end(), bad);
 		REQUIRE_THROWS_AS(QuantizeQ8_0(values.data(), 8, 32), std::runtime_error);
 	}
+}
+
+TEST_CASE("q8: forked executors share weights and independently rebind inputs", "[adapter][q8][fork]") {
+    auto graph = OpGraph("Gather");
+    const auto values = Normal(96 * 64);
+    const auto bytes = Pack(values, 96, 64, false);
+    GgmlExecutorConfig config;
+    config.threads = 1;
+    config.weights = [&](const std::string &, const std::vector<int64_t> &) { return Packed(bytes, values.size(), false); };
+    auto original = std::make_unique<GgmlExecutor>(graph, config);
+    auto sibling = original->Fork(2);
+    REQUIRE(original->SharedWeightBytes(*sibling) == bytes.size());
+    REQUIRE(sibling->PreloadWeights() == 0);
+    HostTensors a {{"x", {{2}, {1, 2}}}}, b {{"x", {{2}, {3, 4}}}};
+    auto expectedA = original->Run(a, {}).at("y");
+    auto expectedB = original->Run(b, {}).at("y");
+    REQUIRE(expectedA.data != expectedB.data);
+    REQUIRE(original->CompileCount() == 1);
+    auto running = std::async(std::launch::async, [&] { return sibling->Run(b, {}).at("y").data; });
+    REQUIRE(original->Run(a, {}).at("y").data == expectedA.data);
+    REQUIRE(running.get() == expectedB.data);
+    original.reset(); // packed storage must survive its first owner's destruction
+    REQUIRE(sibling->Run(a, {}).at("y").data == expectedA.data);
+    REQUIRE(sibling->CompileCount() == 1);
+    REQUIRE(sibling->SharedWeightBytes(*sibling) == bytes.size());
 }

@@ -40,6 +40,18 @@ GgmlExecutor executor(graph, config);
 HostTensors outputs = executor.Run({{"x", {{1, 4}, {0.f, 1.f, 2.f, 3.f}}}}, GgmlRunOptions{});
 ```
 
+For bounded CPU parallelism, `executor.Fork(threads)` returns an independent executor
+sharing the original's preloaded immutable packed/upcast weights. Each sibling owns
+its threadpool, shape cache and activation arena; the host must budget the sum of
+threads of concurrently running siblings. Packed storage survives destruction of
+the original executor. The graph and caller-backed f32 weights must still outlive
+every sibling. Forking device executors is rejected.
+
+Data inputs such as token IDs and attention masks should use `HostTensors` (exactly
+representable integers as floats), which rebinds buffers on each run and caches by
+shape. `GgmlRunOptions::int_inputs` is for constants that steer shape evaluation;
+its values participate in the cache key. Do not remove those values from the key.
+
 ## Quantized weights (q8_0)
 
 The default is `WeightType::F32`: existing callers keep the same float32 execution and outputs. To quantize compatible weights once
