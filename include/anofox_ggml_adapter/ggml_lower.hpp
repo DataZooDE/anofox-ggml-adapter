@@ -169,6 +169,13 @@ public:
 	//! weight once across cached shapes, excludes allocator padding, activations and the caller's original buffers for converted weights.
 	size_t ResidentWeightBytes() const;
 
+	//! CPU-only sibling with its own threadpool, compiled graphs and activation arena. Preloads and shares immutable
+	//! packed/upcast weights with this executor (one allocation, retained even if the original executor dies).
+	//! Graph and external f32 buffers retain their ordinary caller-owned lifetime. Other configuration is unchanged.
+	std::unique_ptr<GgmlExecutor> Fork(int threads);
+	//! Bytes of prepared CPU storage shared with a sibling (diagnostic; f32 caller-backed buffers excluded).
+	size_t SharedWeightBytes(const GgmlExecutor &other) const;
+
 private:
 	struct Impl;
 	std::unique_ptr<Impl> impl_;

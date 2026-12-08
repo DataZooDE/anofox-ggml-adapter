@@ -3400,7 +3400,7 @@ struct GgmlExecutor::Impl {
 	size_t compiles = 0;
 	SharedArena arena; // the plain CPU path's activations, shared by every cached graph
 	size_t uploaded_bytes = 0; // copied to the device so far (UploadedBytes)
-	std::map<std::string, CpuWeight> cpu_weights;
+	std::map<std::string, std::shared_ptr<const CpuWeight>> cpu_weights;
 	std::map<std::string, size_t> resident_weights;
 	std::map<std::string, bool> q8_layouts; // eligible initializer -> transpose ONNX rows before packing
 	std::set<std::string> gather_tables;   // exclusively supported Gather consumers, before checking block alignment
@@ -3570,7 +3570,7 @@ struct GgmlExecutor::Impl {
 
 	const CpuWeight *PrepareCpuWeight(const ::anofox::onnxread::Tensor &t, const ExternalWeight &external, bool preload = false) {
 		auto found = cpu_weights.find(t.name);
-		if (found != cpu_weights.end()) return &found->second;
+		if (found != cpu_weights.end()) return found->second.get();
 		const bool inline_data = !t.raw.empty() || !t.floats.empty();
 		const bool packed = !inline_data && (external.weight_type == WeightType::Q8_0 || external.weight_type == WeightType::Q6_K);
 		const WeightType requested = packed ? external.weight_type : AutomaticWeightType(t.name);
@@ -3661,7 +3661,7 @@ struct GgmlExecutor::Impl {
 			}
 		}
 		resident_weights[t.name] = size;
-		return &cpu_weights.emplace(t.name, std::move(w)).first->second;
+		return cpu_weights.emplace(t.name, std::make_shared<const CpuWeight>(std::move(w))).first->second.get();
 	}
 
 	//! The persistent device copy of an external weight: allocated and uploaded the first time a graph needs it.
@@ -3727,6 +3727,34 @@ GgmlExecutor::GgmlExecutor(const ::anofox::onnxread::Graph &graph, GgmlExecutorC
 }
 
 GgmlExecutor::~GgmlExecutor() = default;
+
+std::unique_ptr<GgmlExecutor> GgmlExecutor::Fork(int threads) {
+	if (impl_->config.device != "cpu") throw std::runtime_error("ggml: shared executor weights require the plain CPU backend");
+	PreloadWeights();
+	std::lock_guard<std::mutex> guard(impl_->mutex);
+	auto config = impl_->config;
+	config.threads = threads;
+	auto sibling = std::make_unique<GgmlExecutor>(impl_->graph, std::move(config));
+	sibling->impl_->cpu_weights = impl_->cpu_weights;
+	sibling->impl_->resident_weights = impl_->resident_weights;
+	return sibling;
+}
+
+size_t GgmlExecutor::SharedWeightBytes(const GgmlExecutor &other) const {
+	if (this == &other) {
+		std::lock_guard<std::mutex> guard(impl_->mutex);
+		size_t bytes = 0;
+		for (const auto &w : impl_->cpu_weights) bytes += w.second->bytes.size();
+		return bytes;
+	}
+	std::scoped_lock guard(impl_->mutex, other.impl_->mutex);
+	size_t bytes = 0;
+	for (const auto &w : impl_->cpu_weights) {
+		const auto found = other.impl_->cpu_weights.find(w.first);
+		if (found != other.impl_->cpu_weights.end() && found->second == w.second) bytes += w.second->bytes.size();
+	}
+	return bytes;
+}
 
 //! The compiled graph for these inputs: the cached one (most recently used first) or a fresh compile. `transient` holds a graph that must not be cached.
 Compiled *GgmlExecutor::Impl::Acquire(const HostTensors &inputs, const GgmlRunOptions &options, std::unique_ptr<Compiled> &transient) {
