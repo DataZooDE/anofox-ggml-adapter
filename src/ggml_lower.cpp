@@ -1660,7 +1660,7 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 	// Size the context from the nodes that reach ggml (the shape pass folds a third of a real graph away). The heaviest lowering
 	// (a multi-axis reduction, a transposed Gemm, a Gather) creates about 16 tensors; 24 leaves headroom, and the per-node
 	// reserve check below turns any shortfall into an exception, because ggml aborts the process when a context overflows.
-	size_t lowered_nodes = 0;
+	size_t lowered_nodes = 0, attention_tile_budget = 0;
 	for (const auto &n : graph.nodes) {
 		bool folded = !n.outputs.empty();
 		for (const auto &o : n.outputs) {
@@ -1668,8 +1668,15 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 			folded = folded && it != evaluated.values.end() && it->second.known;
 		}
 		lowered_nodes += folded ? 0 : 1;
+		if (n.op_type == "Softmax" && !n.inputs.empty()) {
+			const auto &shape = evaluated.values.at(n.inputs[0]).shape;
+			if (shape.size() >= 4) {
+				// Query tiling adds views, flash ops and a balanced concatenation tree.
+				attention_tile_budget += 12 * (static_cast<size_t>(shape[shape.size() - 2]) / 192 + 1);
+			}
+		}
 	}
-	const size_t budget = lowered_nodes * 24 + (graph.initializers.size() + graph.inputs.size()) * 4 + evaluated.values.size() + 256;
+	const size_t budget = attention_tile_budget + lowered_nodes * 24 + (graph.initializers.size() + graph.inputs.size()) * 4 + evaluated.values.size() + 256;
 	ggml_init_params params {ggml_tensor_overhead() * budget + ggml_graph_overhead_custom(budget, false), nullptr, true};
 	compiled->ctx.reset(ggml_init(params));
 	ggml_context_ptr &ctx = compiled->ctx;
@@ -1936,7 +1943,25 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 			out = v->floats[0];
 			return true;
 		};
-		// a 0/-max mask: Where(cond, a, b) with scalar constants a, b each 0 or <= the float16 lowest, seen through shape-only ops
+		// Expanded scalar constants are still uniform (Mitra's full_like/zeros_like
+		// Where arms). Trace only value-preserving shape ops; a nonuniform bias
+		// must not be rounded to F16 or mistaken for a padding mask.
+		auto mask_scalar = [&](std::string t, double &out) {
+			while (!scalar_of(t, out)) {
+				const auto *p = made_by(t);
+				if (!p || p->inputs.empty()) return false;
+				const auto &o = p->op_type;
+				const bool f32_cast = o == "Cast" && p->Attr("to") && p->Attr("to")->i == 1 &&
+				                      value(p->inputs[0]) && value(p->inputs[0])->dtype == ShapeDtype::F32;
+				if (!(o == "Expand" || o == "Reshape" || o == "Unsqueeze" || o == "Squeeze" || o == "Identity" || f32_cast)) {
+					return false;
+				}
+				t = p->inputs[0];
+			}
+			return true;
+		};
+		// A 0/-max Where mask, including expanded scalar arms, through shape-only ops.
+		bool expanded_mask = false;
 		auto is_mask = [&](std::string t) {
 			while (const auto *p = made_by(t)) {
 				const std::string &o = p->op_type;
@@ -1951,7 +1976,9 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 				}
 				double a = 1, b = 1;
 				auto masking = [](double x) { return x == 0.0 || x <= -65504.0; };
-				return scalar_of(p->inputs[1], a) && scalar_of(p->inputs[2], b) && masking(a) && masking(b);
+				if (!mask_scalar(p->inputs[1], a) || !mask_scalar(p->inputs[2], b) || !masking(a) || !masking(b)) return false;
+				expanded_mask = !scalar_of(p->inputs[1], a) || !scalar_of(p->inputs[2], b);
+				return true;
 			}
 			return false;
 		};
@@ -2029,6 +2056,10 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 		}
 		const Shape qs = as4(q_full), kts = as4(kt_full), vs = as4(v_full);
 		const int64_t B = qs[0], H = qs[1], S = qs[2], D = qs[3], SK = kts[3];
+		// Short expanded-mask attentions (Mitra's feature axis) already have a
+		// bounded query dimension. Keep their established lowering; the extension
+		// below targets the long row-attention allocations.
+		if (expanded_mask && S < 64) return nullptr;
 		if (kts[0] != B || kts[1] != H || kts[2] != D || vs[0] != B || vs[1] != H || vs[2] != SK) {
 			return nullptr; // broadcast batch or head dimensions: left to the unfused lowering
 		}
@@ -2053,6 +2084,54 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 		}
 		ggml_context *c = ctx.get();
 		auto rows_contiguous = [&](ggml_tensor *t) { return t->nb[0] == ggml_type_size(t->type) ? t : ggml_cont(c, t); };
+		auto join_tiles = [&](std::vector<ggml_tensor *> tiles, int axis) {
+			while (tiles.size() > 1) {
+				std::vector<ggml_tensor *> joined;
+				for (size_t i = 0; i < tiles.size(); i += 2) {
+					joined.push_back(i + 1 == tiles.size() ? tiles[i] : ggml_concat(c, tiles[i], tiles[i + 1], axis));
+				}
+				tiles = std::move(joined);
+			}
+			return tiles[0];
+		};
+		if (expanded_mask) {
+			// Mitra's strict logit gate rejects the CPU flash kernel's changed
+			// reduction order. Tile queries while retaining the original F32 QK,
+			// full-key softmax and PV reductions. Scratch is O(SK * 192), not
+			// O(SK * S); no F16 mask or short-query padding is needed here.
+			if (ms[2] != 1) return nullptr;
+			ggml_tensor *q = tensor_of(n, qn);
+			ggml_tensor *kt = tensor_of(n, ktn);
+			const auto k_origin = low.transposed_from.find(kt);
+			// Keep the same contiguous F32 K layout, but copy it directly from
+			// the original when available. The ONNX K^T copy then becomes dead.
+			ggml_tensor *k = k_origin != low.transposed_from.end() && SameNe(k_origin->second, {D, SK, H, B})
+			                     ? low.Contiguous(k_origin->second)
+			                     : ggml_cont(c, ggml_transpose(c, kt));
+			ggml_tensor *vt = ggml_cont(c, ggml_transpose(c, tensor_of(n, vn)));
+			ggml_tensor *m = ggml_reshape_4d(c, low.Contiguous(tensor_of(n, mask)), SK, 1, ms[1], ms[0]);
+			ggml_tensor *out = nullptr;
+			constexpr int64_t query_tile = 192;
+			for (int64_t start = 0; start < S; start += query_tile) {
+				const int64_t rows = std::min(query_tile, S - start);
+				ggml_tensor *qt = ggml_view_4d(c, q, D, rows, H, B, q->nb[1], q->nb[2], q->nb[3], start * q->nb[1]);
+				ggml_tensor *scores = low.MulMat(k, low.Contiguous(qt));
+				if (scale != 1.0) scores = ggml_scale(c, scores, static_cast<float>(scale));
+				scores = ggml_add(c, scores, m);
+				ggml_tensor *probs = ggml_soft_max(c, scores);
+				ggml_tensor *part = low.MulMat(vt, probs); // [Dv, rows, H, B]
+				// Chain disjoint writes into one output. Each set depends on the
+				// previous set, so tiles finish in order without retaining a concat tree.
+				if (start == 0) {
+					// A computed output has a layer-local lifetime. A bare leaf would
+					// be reserved for every layer before graph execution starts.
+					out = rows == S ? part : ggml_pad(c, part, 0, static_cast<int>(S - rows), 0, 0);
+				} else {
+					out = ggml_set_inplace(c, out, part, out->nb[1], out->nb[2], out->nb[3], start * out->nb[1]);
+				}
+			}
+			return out;
+		}
 		// ggml runs a different flash-attention kernel by query count (one row: split-KV; under 64: per row; from 64: tiled), and they sum in
 		// different orders: a row's result would depend on how many rows share the batch (TabFM answers query rows against a fixed context
 		// and promises the same answer however they are batched). Queries are padded with zero rows to the tiled kernel's 64 (ggml-cpu's
@@ -2070,11 +2149,17 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 		                     ? k_origin->second
 		                     : rows_contiguous(ggml_transpose(c, kt)); // kT [SK, D, H, B] -> [D, SK, H, B]
 		ggml_tensor *v = rows_contiguous(tensor_of(n, vn));                                          // ne [Dv, SK, H, B]
+		// A key-padding mask is independent of the query row. Reuse at most
+		// 256 repeated rows across all query tiles instead of allocating [B,H,S,SK].
+		// The existing CPU flash kernel handles the key tiles and online softmax.
+		constexpr int64_t kQueryTile = 256; // multiple of the kernel's 64-row tile
+		const bool tile_queries = !mask.empty() && ms[2] == 1 && S > kQueryTile;
+		const int64_t mask_rows = tile_queries ? kQueryTile : SQ;
 		ggml_tensor *m16 = nullptr;
 		if (!mask.empty()) {
-			// The kernel reads one mask row per query row (no broadcast over queries), so a key-padding mask is repeated to S rows: the
-			// float16 copy depends on S, and attentions over the same mask with other query lengths need their own.
-			const std::string key = mask + "#" + std::to_string(SQ);
+			// The kernel reads one mask row per query row. Key masks need only a
+			// bounded tile of identical rows; genuine pairwise masks retain their rows.
+			const std::string key = mask + "#" + std::to_string(mask_rows);
 			auto cached = f16_masks.find(key);
 			if (cached != f16_masks.end()) {
 				m16 = cached->second;
@@ -2082,9 +2167,8 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 				ggml_tensor *m = low.Contiguous(tensor_of(n, mask));
 				m = ggml_reshape_4d(c, m, SK, ms[2], ms[1], ms[0]);
 				if (ms[2] != S) {
-					// one mask row for every query: cast first, then repeated to all SQ rows in float16 (no float32 [SK, SQ] intermediate;
-					// the cached copy is the same for any S that pads to SQ)
-					m16 = ggml_repeat(c, ggml_cast(c, m, GGML_TYPE_F16), ggml_new_tensor_4d(c, GGML_TYPE_F16, SK, SQ, ms[1], ms[0]));
+					// Cast before repeating to the tile length: no float32 [SK,SQ] intermediate.
+					m16 = ggml_repeat(c, ggml_cast(c, m, GGML_TYPE_F16), ggml_new_tensor_4d(c, GGML_TYPE_F16, SK, mask_rows, ms[1], ms[0]));
 				} else {
 					if (SQ != S) {
 						m = ggml_pad(c, m, 0, static_cast<int>(SQ - S), 0, 0); // a mask row per query: padding rows see every key (dropped)
@@ -2093,6 +2177,24 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 				}
 				f16_masks[key] = m16;
 			}
+		}
+		if (tile_queries) {
+			std::vector<ggml_tensor *> tiles;
+			for (int64_t start = 0; start < S; start += kQueryTile) {
+				const int64_t rows = std::min(kQueryTile, S - start);
+				ggml_tensor *qt = ggml_view_4d(c, q, D, rows, H, B, q->nb[1], q->nb[2], q->nb[3], start * q->nb[1]);
+				if (rows < kTiledRows) {
+					qt = ggml_pad(c, low.Contiguous(qt), 0, static_cast<int>(kTiledRows - rows), 0, 0);
+				}
+				ggml_tensor *part = ggml_flash_attn_ext(c, qt, k, v, m16, static_cast<float>(scale), 0.0f, 0.0f);
+				if (rows < kTiledRows) {
+					part = ggml_view_4d(c, part, part->ne[0], H, rows, B, part->nb[1], part->nb[2], part->nb[3], 0);
+				}
+				tiles.push_back(part);
+			}
+			// Balanced joins avoid both a deep graph and repeatedly copying a growing
+			// prefix. Peak live storage remains linear in S, including the outputs.
+			return ggml_permute(c, join_tiles(std::move(tiles), 2), 0, 2, 1, 3);
 		}
 		ggml_tensor *fa = ggml_flash_attn_ext(c, q, k, v, m16, static_cast<float>(scale), 0.0f, 0.0f);
 		if (SQ != S) {
@@ -2139,7 +2241,13 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 			if (xv == low.shapes.end() || xv->second.known || xv->second.dtype != ShapeDtype::F32 || xv->second.shape != low.shapes.at(n.outputs.at(0)).shape) {
 				return nullptr;
 			}
-			return ggml_gelu_erf(ctx.get(), low.Contiguous(tensor_of(n, x)));
+			ggml_tensor *t = low.Contiguous(tensor_of(n, x));
+			// As with projection bias, keep the elementwise activation before
+			// a storage reshape so ggml can reuse its sole consumer's buffer.
+			if (cpu_backend && t->op == GGML_OP_RESHAPE && ggml_is_contiguous(t->src[0])) {
+				return low.Unfold(n, ggml_gelu_erf(ctx.get(), t->src[0]), xv->second.shape);
+			}
+			return ggml_gelu_erf(ctx.get(), t);
 		};
 		// (x * (erf(x / sqrt 2) + 1)) * 0.5, the half outside
 		const std::string m = other_than(&n, "Mul", 0.5, 0.0);
@@ -2157,6 +2265,26 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 			if (!a.empty() && erf_plus_one_of(a, x)) {
 				return gelu_of(x);
 			}
+		}
+		return nullptr;
+	};
+
+	// Keep a projection's vector bias add in its flat MatMul layout, then
+	// restore the ONNX shape. ggml cannot reuse the allocation through the
+	// intervening reshape view; moving this elementwise add avoids a second
+	// full MLP buffer without changing any arithmetic or forcing aliasing.
+	auto fuse_projection_bias = [&](const ::anofox::onnxread::Node &n) -> ggml_tensor * {
+		if (n.inputs.size() != 2) return nullptr;
+		for (int side = 0; side < 2; ++side) {
+			const auto &av = low.shapes.at(n.inputs[side]);
+			const auto &bv = low.shapes.at(n.inputs[1 - side]);
+			if (av.dtype != ShapeDtype::F32 || bv.dtype != ShapeDtype::F32 || bv.shape.size() != 1 ||
+			    av.shape != low.shapes.at(n.outputs.at(0)).shape) continue;
+			ggml_tensor *a = tensor_of(n, n.inputs[side]);
+			if (a->op != GGML_OP_RESHAPE || a->src[0]->op != GGML_OP_MUL_MAT ||
+			    a->ne[0] != bv.shape[0] || a->src[0]->ne[0] != bv.shape[0]) continue;
+			ggml_tensor *b = tensor_of(n, n.inputs[1 - side]);
+			return low.Unfold(n, ggml_add(ctx.get(), a->src[0], b), av.shape);
 		}
 		return nullptr;
 	};
@@ -2414,6 +2542,8 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 		} else if (op == "Mul" && (out = fuse_gelu(n)) != nullptr) {
 		} else if (op == "Mul" && (out = fuse_rmsnorm(n)) != nullptr) {
 			// the fused exact GELU (above)
+		} else if (op == "Add" && cpu_backend && (out = fuse_projection_bias(n)) != nullptr) {
+			// Projection bias before its storage reshape (above).
 		} else if (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") {
 			// Integers computed from float data live as floats; ONNX integer Div truncates toward zero.
 			const bool integer_div = op == "Div" && low.shapes.at(n.outputs.at(0)).dtype == ShapeDtype::I64;

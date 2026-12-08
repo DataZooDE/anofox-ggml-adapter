@@ -73,6 +73,8 @@ def fmt(kind, name, arr):
 
 def case(name, op, inputs, nodes=None, inits=None, functions=(), **attrs):
     """One case: `op` over float `inputs` {name: array}; `inits` are baked into the graph as initializers."""
+    if os.environ.get("ANOFOX_GOLDEN_ONLY") and name not in os.environ["ANOFOX_GOLDEN_ONLY"].split(","):
+        return
     inits = inits or {}
     inputs = {n: np.asarray(a) for n, a in inputs.items()}  # np.float32 scalars -> 0-d arrays
     if nodes is None:
@@ -104,7 +106,8 @@ def case(name, op, inputs, nodes=None, inits=None, functions=(), **attrs):
 
 os.makedirs(OUT, exist_ok=True)
 for stale in os.listdir(OUT):
-    os.remove(os.path.join(OUT, stale))
+    if not os.environ.get("ANOFOX_GOLDEN_ONLY"):
+        os.remove(os.path.join(OUT, stale))
 
 # --- plumbing ---
 case("identity_2d", "Identity", {"x": spiked(3, 4)})
@@ -896,5 +899,31 @@ for tag, (b, t, h, d) in {"one_token": (1, 1, 2, 16), "batch": (3, 9, 2, 16), "l
         "q": unit(rand(b, t, h, d)), "k": unit(rand(b, t, h, d)), "v": rand(b, t, h, d),
         "g": (-np.exp(rand(b, t, h, 1) * 2 - 2)).astype(np.float32), "beta": (1 / (1 + np.exp(-rand(b, t, h, 1)))).astype(np.float32)},
         nodes=[helper.make_node("GatedDeltaRule", ["q", "k", "v", "g", "beta"], ["y"], domain="anofox")], functions=[gated_delta_rule.function()])
+
+# Mitra's Where arms are expanded constants, not scalars. 513 queries exercise
+# multiple query tiles and a one-row tail; distinct batch/head masks catch
+# stride or broadcast mistakes. No row is fully masked.
+for nonuniform in (False, True):
+    n, b, h, d = 513, 2, 2, 4
+    keep = (np.arange(n)[None, None, None, :] < np.array([[513, 301], [251, 17]])[:, :, None, None])
+    inits = {"zero": np.float32(0), "negative": np.float32(-1e9),
+             "shape": np.array([b, h, 1, n], np.int64), "scale": np.float32(0.5)}
+    if nonuniform:
+        inits["zero"] = rand(b, h, 1, n)  # real-valued bias must NOT fuse
+    case("sdpa_expanded_bias_unfused" if nonuniform else "sdpa_expanded_keymask", "MatMul",
+         {"q": rand(b, h, n, d), "k": rand(b, h, n, d), "v": rand(b, h, n, d), "keep": keep},
+         nodes=[helper.make_node("Expand", ["zero", "shape"], ["zeros"]),
+                helper.make_node("Expand", ["negative", "shape"], ["negatives"]),
+                helper.make_node("Where", ["keep", "zeros", "negatives"], ["mask"]),
+                helper.make_node("Transpose", ["k"], ["kt"], perm=[0, 1, 3, 2]),
+                helper.make_node("MatMul", ["q", "kt"], ["scores"]),
+                helper.make_node("Mul", ["scores", "scale"], ["scaled"]),
+                helper.make_node("Add", ["scaled", "mask"], ["masked"]),
+                helper.make_node("Softmax", ["masked"], ["probs"], axis=-1),
+                helper.make_node("MatMul", ["probs", "v"], ["y"])], inits=inits)
+
+# Existing scalar-mask fusion also bounds the repeated mask with query tiles.
+sdpa_case("sdpa_tiled_keymask", 2, 2, 513, 4,
+          (np.arange(513)[None, None, None, :] < np.array([[513, 301], [251, 17]])[:, :, None, None]))
 
 print(len(os.listdir(OUT)) // 2, "cases in", os.path.normpath(OUT))
