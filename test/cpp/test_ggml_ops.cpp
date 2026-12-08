@@ -960,7 +960,9 @@ TEST_CASE("ggml_lowering: scaled-dot-product attention fuses into one flash atte
 	};
 	for (const Want &w : {Want {"sdpa_band_keypad_tiled", 1}, Want {"sdpa_keypad_short_swapped", 1}, Want {"sdpa_no_mask", 1},
 	                      Want {"sdpa_float_bias_unfused", 0}, Want {"sdpa_shared_mask_two_query_lengths", 2},
-	                      Want {"sdpa_single_query_split_kv", 1}, Want {"sdpa_rank5", 1}, Want {"sdpa_nan_guard", 1}, Want {"sdpa_known_mask", 1}}) {
+	                      Want {"sdpa_single_query_split_kv", 1}, Want {"sdpa_rank5", 1}, Want {"sdpa_nan_guard", 1}, Want {"sdpa_known_mask", 1},
+	                      Want {"sdpa_expanded_keymask", 0}, Want {"sdpa_expanded_bias_unfused", 0},
+	                      Want {"sdpa_tiled_keymask", 3}}) {
 		const std::string stem = std::string("test/fixtures/ggml_ops/") + w.stem;
 		INFO("case " << w.stem);
 		const Case c = ReadCase(stem);
@@ -976,7 +978,14 @@ TEST_CASE("ggml_lowering: scaled-dot-product attention fuses into one flash atte
 			const int softmax = ops.count("SOFT_MAX") ? ops.at("SOFT_MAX") : 0;
 			const int want = w.fused; // "cpu-sched" runs on the CPU backend too: both paths fuse, so they stay bit-identical
 			REQUIRE(fused == want);
-			REQUIRE(softmax == (want == 0 ? 1 : 0)); // the unfused chain is not computed next to the fused op
+			if (std::string(w.stem) == "sdpa_expanded_keymask") {
+				// 513 queries in 192-row F32 tiles: the full-key reductions stay
+				// bit-stable, but no [513,513] score tensor survives lowering.
+				REQUIRE(ops.at("SOFT_MAX") == 3);
+				REQUIRE(ops.at("MUL_MAT") == 6);
+				REQUIRE(ops.at("TRANSPOSE") == 1); // only V: K is read before its ONNX transpose
+			}
+			REQUIRE(softmax == (std::string(w.stem) == "sdpa_expanded_keymask" ? 3 : (want == 0 ? 1 : 0))); // the unfused chain is not computed next to the fused op
 		}
 	}
 }
@@ -1338,4 +1347,50 @@ TEST_CASE("q8: default and explicit f32 preserve the pre-q8 fixture bits", "[ada
 	// Captured on the original engine (7eb12f6), AVX2 CPU kernels; other architectures may accumulate differently.
 	REQUIRE(std::memcmp(implicit.data.data(), baseline, sizeof(baseline)) == 0);
 #endif
+}
+
+TEST_CASE("ggml_lowering: reshaped projection bias reuses the MLP buffer", "[adapter][ggml][ggml_ops][projection_memory]") {
+	::anofox::onnxread::Graph g;
+	g.inputs = {"x", "w", "b"};
+	g.nodes = {MakeNode("MatMul", {"x", "w"}, "projection"), MakeNode("Add", {"projection", "b"}, "biased"),
+	           MakeNode("ReduceMean", {"biased"}, "y")};
+	g.outputs = {"y"};
+	HostTensors inputs;
+	inputs["x"] = {{8, 16, 8}, std::vector<float>(8 * 16 * 8, 1.0f)};
+	inputs["w"] = {{8, 2048}, std::vector<float>(8 * 2048, 1.0f)};
+	inputs["b"] = {{2048}, std::vector<float>(2048, 1.0f)};
+	GgmlExecutorConfig config;
+	config.threads = 3;
+	bool shared = false;
+	SECTION("single consumer") {}
+	SECTION("bias followed by GELU") {
+		for (const auto &kv : std::vector<std::pair<std::string, float>> {{"sqrt2", std::sqrt(2.0f)}, {"one", 1.0f}, {"half", 0.5f}}) {
+			::anofox::onnxread::Tensor t;
+			t.name = kv.first;
+			t.data_type = 1;
+			t.floats = {kv.second};
+			g.initializers.push_back(t);
+		}
+		g.nodes.pop_back();
+		g.nodes.push_back(MakeNode("Div", {"biased", "sqrt2"}, "scaled"));
+		g.nodes.push_back(MakeNode("Erf", {"scaled"}, "erf"));
+		g.nodes.push_back(MakeNode("Add", {"erf", "one"}, "shifted"));
+		g.nodes.push_back(MakeNode("Mul", {"biased", "shifted"}, "product"));
+		g.nodes.push_back(MakeNode("Mul", {"product", "half"}, "activated"));
+		g.nodes.push_back(MakeNode("ReduceMean", {"activated"}, "y"));
+	}
+	SECTION("commuted bias") { std::swap(g.nodes[1].inputs[0], g.nodes[1].inputs[1]); }
+	SECTION("projection is also observable") {
+		g.outputs.push_back("projection");
+		shared = true;
+	}
+	GgmlExecutor executor(g, config);
+	const auto result = executor.Run(inputs, {});
+	REQUIRE(result.at("y").data == std::vector<float> {9.0f});
+	if (shared) {
+		REQUIRE(result.at("projection").data == std::vector<float>(8 * 16 * 2048, 8.0f));
+	} else {
+		INFO("activation bytes " << executor.ActivationBytes());
+		REQUIRE(executor.ActivationBytes() <= 1536 * 1024);
+	}
 }
