@@ -2281,7 +2281,11 @@ std::unique_ptr<Compiled> CompileGraph(const ::anofox::onnxread::Graph &graph, c
 			if (av.dtype != ShapeDtype::F32 || bv.dtype != ShapeDtype::F32 || bv.shape.size() != 1 ||
 			    av.shape != low.shapes.at(n.outputs.at(0)).shape) continue;
 			ggml_tensor *a = tensor_of(n, n.inputs[side]);
-			if (a->op != GGML_OP_RESHAPE || a->src[0]->op != GGML_OP_MUL_MAT ||
+			// A weight product is ggml's MUL_MAT, or on Apple builds the Accelerate SGEMM custom op (MulMat above).
+			const auto is_product = [](const ggml_tensor *t) {
+				return t->op == GGML_OP_MUL_MAT || (t->op == GGML_OP_CUSTOM && std::string(ggml_get_name(t)) == "accelerate_sgemm");
+			};
+			if (a->op != GGML_OP_RESHAPE || !is_product(a->src[0]) ||
 			    a->ne[0] != bv.shape[0] || a->src[0]->ne[0] != bv.shape[0]) continue;
 			ggml_tensor *b = tensor_of(n, n.inputs[1 - side]);
 			return low.Unfold(n, ggml_add(ctx.get(), a->src[0], b), av.shape);
